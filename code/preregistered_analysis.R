@@ -4,14 +4,29 @@
 # In RStudio: source("code/preregistered_analysis.R"); run_preregistered_analysis()
 # The script prints aggregate results and does not write participant data.
 
-prereg_script_path <- if (sys.nframe() == 0L) {
-  sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value = TRUE))
-} else {
-  sys.frame(1)$ofile
-}
-hbsc_preprocessing <- new.env()
-source(file.path(dirname(normalizePath(prereg_script_path, mustWork = TRUE)),
-                 "power_analysis.R"), local = hbsc_preprocessing)
+prereg_command_file <- sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value = TRUE))
+hbsc_preprocessing <- local({
+  source_paths <- unlist(lapply(rev(sys.frames()), function(frame) {
+    path <- get0("ofile", envir = frame, inherits = FALSE)
+    if (is.character(path)) path else NULL
+  }), use.names = FALSE)
+  editor_path <- if (requireNamespace("rstudioapi", quietly = TRUE) &&
+                    rstudioapi::isAvailable()) {
+    tryCatch(rstudioapi::getSourceEditorContext()$path, error = function(e) character())
+  }
+  paths <- c(source_paths, prereg_command_file, editor_path)
+  paths <- paths[!is.na(paths) & nzchar(paths) & file.exists(paths) & !dir.exists(paths)]
+  directories <- unique(c(dirname(paths), "code", "."))
+  candidates <- file.path(directories, "power_analysis.R")
+  candidates <- candidates[file.exists(candidates) & !dir.exists(candidates)]
+  if (!length(candidates)) {
+    stop("Cannot find power_analysis.R. Keep it beside preregistered_analysis.R ",
+         "and source the script from its saved file or open the project root.", call. = FALSE)
+  }
+  preprocessing <- new.env(parent = parent.env(environment()))
+  source(candidates[1L], local = preprocessing)
+  preprocessing
+})
 
 model_diagnostics <- function(model) {
   convergence <- model@optinfo$conv
@@ -133,7 +148,7 @@ run_preregistered_analysis <- function(data_path = NULL, reference_path = NULL,
                  benchmark = benchmark, simulation = simulation))
 }
 
-if (sys.nframe() == 0L) {
+if (sys.nframe() == 0L && length(prereg_command_file)) {
   args <- commandArgs(trailingOnly = TRUE)
   if (length(args) > 1L) stop("Usage: Rscript preregistered_analysis.R [nsim]")
   run_preregistered_analysis(nsim = if (length(args)) as.numeric(args[1]) else 1000L)
