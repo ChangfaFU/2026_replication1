@@ -148,7 +148,7 @@ preprocess_hbsc2018 <- function(data_path = NULL, reference_path = NULL,
   data_path <- paths$data
   reference_path <- paths$reference
   number <- function(x) suppressWarnings(as.numeric(gsub(",", ".", x, fixed = TRUE)))
-  required <- c("HBSC", "seqno_int", "region", "age", "agecat", "sex", "thinkbody",
+  required <- c("HBSC", "seqno_int", "countryno", "region", "age", "agecat", "sex", "thinkbody",
     "bodyweight", "bodyheight", "countryborn", "countrybornmo", "countrybornfa",
     "fasfamcar", "fasbedroom", "fascomputers", "fasbathroom", "fasdishwash", "fasholidays")
   header <- names(read.table(data_path, header = TRUE, sep = ";", nrows = 0, check.names = FALSE, fileEncoding = "UTF-8-BOM"))
@@ -169,8 +169,10 @@ preprocess_hbsc2018 <- function(data_path = NULL, reference_path = NULL,
   # Paper Sections 2.2.1 and 2.2.5: BMI/FAI; WHO implementation is documented above.
   age <- number(d$age); sex <- number(d$sex); agecat <- number(d$agecat)
   mass <- number(d$bodyweight); height <- number(d$bodyheight)
+  # The public-release codebook defines these ranges in kg and cm.
+  mass[!is.finite(mass) | mass < 20 | mass > 150] <- NA_real_
+  height[!is.finite(height) | height < 120 | height > 200] <- NA_real_
   bmi <- mass / (height/100)^2
-  bmi[!is.finite(bmi) | mass <= 0 | height <= 0] <- NA_real_
   z <- who_bmi_z(bmi, age, sex, ref)
   perceived <- number(d$thinkbody); perceived[!perceived %in% 1:5] <- NA_real_
   actual <- as.integer(cut(z, c(-Inf,-2,-1,1,2,Inf), right = FALSE))
@@ -179,6 +181,12 @@ preprocess_hbsc2018 <- function(data_path = NULL, reference_path = NULL,
 
   # Sections 2.2.2-2.2.3: migration and own/maternal/paternal origin hierarchy.
   # Detailed UK geography; unresolved broad GB is not invented or treated as native.
+  # Translate numeric survey units into identifiers comparable to ISO birthplaces.
+  survey_lookup <- unique(d[c("countryno", "region")])
+  if (anyNA(survey_lookup) || anyDuplicated(survey_lookup$countryno) ||
+      anyDuplicated(survey_lookup$region))
+    stop("Survey country codes do not map one-to-one to HBSC region identifiers.")
+  d$region <- survey_lookup$region[match(d$countryno, survey_lookup$countryno)]
   iso <- classify_iso_2018(d, uk = "detailed")
   country <- iso$receiving_iso
 
@@ -209,20 +217,30 @@ preprocess_hbsc2018 <- function(data_path = NULL, reference_path = NULL,
     one_native_parent = as.integer(iso$one_native_parent), receiving = country, origin = iso$origin_iso)
   immigrant <- iso$migration %in% TRUE
   standards <- is.finite(receiving_standard) & is.finite(origin_standard)
-  complete <- immigrant & valid_fai & standards & complete.cases(sample)
+  eligible <- immigrant & valid_fai & standards
+  covariates <- c("age", "girl", "fas_quintile", "bmi_z",
+                  "generation15", "one_native_parent")
+  missing_covariates <- colSums(is.na(sample[eligible, covariates]))
+  complete <- eligible & complete.cases(sample)
   sample <- sample[complete, ]
   if (nrow(sample) < 2 || !is.finite(sd(sample$age)) || sd(sample$age) == 0)
     stop("Insufficient complete-case sample or no age variation.")
   sample$age_z <- as.numeric(scale(sample$age))
   flow <- data.frame(stage = c("Imported records", "Valid reference FAI (separate reference population)",
     "Known migration background", "Migration background plus origin/receiving standards",
+    "Valid FAI and known migration background",
+    "Valid FAI, migration background and both standards",
+    "Excluded from eligible sample for missing model data",
     "Complete model sample"),
-    N = c(nrow(d), sum(valid_fai), sum(immigrant), sum(immigrant & standards), nrow(sample)))
+    N = c(nrow(d), sum(valid_fai), sum(immigrant), sum(immigrant & standards),
+      sum(valid_fai & immigrant), sum(eligible), sum(eligible & !complete), nrow(sample)))
   # k is counted from the specified fixed-effect design, not the CSV's column count.
   design <- model.matrix(~ receiving_standard + origin_standard + age_z * girl +
     fas_quintile + bmi_z + generation15 + one_native_parent, data = sample)
   if (qr(design)$rank != ncol(design)) stop("Fixed-effect design is rank-deficient.")
   result <- list(N = nrow(sample), k = ncol(design) - 1L, sample_flow = flow,
+    covariate_missingness = missing_covariates,
+    survey_units = nrow(survey_lookup),
     receiving_countries = length(unique(sample$receiving)),
     origin_countries = length(unique(sample$origin)),
     generations = table(sample$generation15), source = normalizePath(data_path))
